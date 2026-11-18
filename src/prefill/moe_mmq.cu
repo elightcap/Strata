@@ -581,6 +581,14 @@ void prep_group(const GuardTab& g, size_t guard_bytes, void* tail_gu, void* tail
 #endif
 }
 
+bool swiglu_quant_hip_on() {   // STRATA_SWIGLU_Q8=1 (HIP, opt-in): the fused pass in the grouped path too
+#if defined(__HIPCC__)
+    static const bool on = [] { const char* v = std::getenv("STRATA_SWIGLU_Q8"); return v != nullptr && v[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
 bool swiglu_quant_ok(int t) {
 #if defined(__HIPCC__)
     return swiglu_quant_hip_on() && supported(t) && !fp4_activations(t) && mmq_get_q8_1_ds_layout((ggml_type) t) == MMQ_Q8_1_DS_LAYOUT_D4;
