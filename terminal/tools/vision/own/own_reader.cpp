@@ -100,7 +100,10 @@ int own_reader_run(const OwnReaderOptions& o) {
         return cpu->encode(prep, threads, rows, nx, ny, e);
     };
 #ifdef STRATA_VIT_GPU
-    if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
+    // --no-warmup (#5698, the server's opt-in vision.elastic_no_warmup): the engine is already running and the server shrank its expert cache by
+    // elastic_mib before starting this reader, so the first real picture can take its buffers inside that room; the warm-up would only delay it.
+    if (gpu && o.no_warmup) std::fprintf(stderr, "strata-vision: no warm-up (--no-warmup)\n");
+    if (gpu && !o.no_warmup) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
         ImageU8 gray;
         gray.w = gray.h = 2048;

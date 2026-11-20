@@ -17,6 +17,7 @@ struct OwnReaderOptions {
     int threads = 0;          // CPU threads (<= 0: half the hardware threads, at most 16, as the mtmd reader)
     int max_tokens = 0;       // the helper's --max-tokens (0: the tower's own limit); a picture over it by more than an eighth is refused
     int min_tokens = 0;
+    bool no_warmup = false;   // --no-warmup (#5698): an on-demand ("elastic") GPU start skips the warm-up encode; its buffers were claimed at load
 };
 
 // Test hook (STRATA_VIT_TEST_FAIL=gpu|load|warmup): our tower fails at that point before READY, as if there were no GPU, the load had failed, or the warm-up had
