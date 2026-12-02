@@ -41,6 +41,10 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+#if defined(__linux__)
+#include <sys/mman.h>   // memfd_create: STRATA_RESIDENT_MEMFD
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -1165,6 +1169,116 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+
+#if defined(__linux__)
+// STRATA_RESIDENT_MEMFD: the complement lives in a memfd the "server" (this test) keeps.  A second source after close()
+// finds the experts in place and copies only what an adaptive swap moved; a changed model, an incomplete header and a
+// changed plan are rebuilt; close() unmaps the arena (the memfd keeps the pages) instead of freeing it.
+void test_resident_memfd(bool pin) {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    setenv("STRATA_EXCHANGE_ROTATE", "0", 1);
+    TempDirectory dir;
+    std::string err;
+    require(expert_layout_load(dir.path.string(), 1, 5, err), err);
+    const size_t bytes = (size_t) BLOB;
+    std::vector<std::vector<uint8_t>> truth(5, std::vector<uint8_t>(bytes));
+    auto write_model = [&](uint8_t salt) {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary | std::ios::trunc);
+        for (size_t e = 0; e < truth.size(); ++e) {
+            for (size_t i = 0; i < bytes; ++i) truth[e][i] = (uint8_t) (((i * 131u + e * 37u) ^ (i >> 8)) + salt);
+            out.write((const char*) truth[e].data(), (std::streamsize) bytes);
+        }
+        require((bool) out, "fixture write failed");
+    };
+    write_model(0);
+    const int mfd = memfd_create("strata-keep-test", 0);
+    require(mfd >= 0, "memfd_create failed");
+    const std::string path = "/proc/self/fd/" + std::to_string(mfd);
+    setenv("STRATA_RESIDENT_MEMFD", path.c_str(), 1);
+    auto mapped = [&]() {   // whether this process still maps the memfd
+        std::ifstream maps("/proc/self/maps");
+        std::string line;
+        while (std::getline(maps, line)) if (line.find("strata-keep-test") != std::string::npos) return true;
+        return false;
+    };
+    const std::vector<std::pair<int32_t, int32_t>> rank{{0,0},{0,1},{0,2},{0,3},{0,4}};
+    // one engine start: experts `gpu` in the GPU cache, the complement of 2 experts in RAM (ranked 0..4, budget 2 blobs)
+    auto start = [&](FileExpertSource& src, ExpertCache& cache, std::initializer_list<int> gpu) {
+        require(src.open(dir.path.string(), 1, 5, err), err);
+        require(cache.open(2, 1, 5, BLOB, err), err);
+        for (int e : gpu) {
+            const int slot = cache.admit(0, e);
+            require(slot >= 0 && cache.fill_slot_blocking(slot, truth[e].data(), err), err);
+        }
+        require(src.pin_cache_complement(cache, err, pin, {}, -1, 0, 2 * bytes, &rank), err);
+        require(src.resident_kept(), "the complement is not the kept copy");
+        std::vector<uint8_t> actual(bytes);
+        for (int e = 0; e < 5; ++e)
+            require(src.copy_blob(0, e, actual.data()) && actual == truth[e], "kept copy: wrong bytes");
+    };
+    {   // 1. a cold start fills the memfd; one adaptive swap moves expert 2 (GPU) into expert 0's place
+        FileExpertSource src;
+        ExpertCache cache;
+        start(src, cache, {2, 3});
+        require(src.resident_kept_reused() == 0, "a cold start reused bytes");
+        require(src.has_resident(0, 0) && src.has_resident(0, 1), "plan: experts 0 and 1 in RAM");
+        require(src.reserve_exchanges(1, err), err);
+        const uint8_t* prior = src.blob(0, 0);
+        uint8_t* eviction = src.exchange_buffer(0);
+        require(cudaMemcpy(eviction, cache.device_slot(0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H failed");
+        require(src.stage_exchange(0, 0, 2, 0), "stage rejected");
+        require(cache.fill_slot_blocking(0, prior, err), err);
+        require(src.commit_exchanges() == 1, "commit failed");
+        require(src.has_resident(0, 2) && !src.has_resident(0, 0), "swap residency wrong");
+        require(mapped(), "the kept copy is not mapped");
+        src.close();
+        require(!mapped(), "close() did not unmap the kept copy");
+    }
+    {   // 2. the next start, same GPU cache: expert 1 is still in its place, expert 0 is copied again (2 took its place)
+        FileExpertSource src;
+        ExpertCache cache;
+        start(src, cache, {2, 3});
+        require(src.resident_kept_reused() == bytes, "reuse after a swap: expected expert 1 only");
+        src.close();
+    }
+    {   // 3. the same again with nothing moved: everything is reused
+        FileExpertSource src;
+        ExpertCache cache;
+        start(src, cache, {2, 3});
+        require(src.resident_kept_reused() == 2 * bytes, "an unchanged start did not reuse everything");
+        src.close();
+    }
+    {   // 4. an incomplete header (a copy that never finished): rebuilt
+        const uint64_t zero = 0;
+        require(pwrite(mfd, &zero, 8, 8) == 8, "pwrite failed");
+        FileExpertSource src;
+        ExpertCache cache;
+        start(src, cache, {2, 3});
+        require(src.resident_kept_reused() == 0, "an incomplete copy was reused");
+        src.close();
+    }
+    {   // 5. a changed plan (other experts on the GPU): the places differ, copied again
+        FileExpertSource src;
+        ExpertCache cache;
+        start(src, cache, {0, 1});
+        require(src.resident_kept_reused() == 0, "a changed plan reused bytes");
+        src.close();
+    }
+    {   // 6. a changed model (the file rewritten): rebuilt, the new bytes served
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // a different mtime
+        write_model(7);
+        FileExpertSource src;
+        ExpertCache cache;
+        start(src, cache, {0, 1});
+        require(src.resident_kept_reused() == 0, "a changed model was reused");
+        src.close();
+    }
+    unsetenv("STRATA_RESIDENT_MEMFD");
+    close(mfd);
+    std::cout << "resident memfd: pinned=" << pin << " reuse, swap, incomplete, plan, model, unmap: PASS\n";
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1193,6 +1307,10 @@ int main(int argc, char** argv) {
             test_foresight_exchange(true);
             test_replace_resident(true);
             test_replace_resident(false);
+#if defined(__linux__)
+            test_resident_memfd(true);
+            test_resident_memfd(false);
+#endif
         }
         std::cout << "file_expert_source_test: PASS\n";
         return 0;

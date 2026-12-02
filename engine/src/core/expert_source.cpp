@@ -8,6 +8,7 @@
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
+#include "strata/core/resident_keep.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -72,6 +73,7 @@
 #include <cerrno>
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
 #include <sched.h>
+#include <sys/file.h>   // flock: STRATA_RESIDENT_MEMFD
 #include <sys/syscall.h>
 #endif
 
@@ -1698,9 +1700,22 @@ void FileExpertSource::close() {
             if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
             if (complement_locked_ > 0)
                 strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+#if !defined(_WIN32)
+            if (keep_map_ != nullptr) (void) munmap(keep_map_, (size_t) keep_map_bytes_);   // the memfd keeps the pages
+            else
+#endif
             std::free(complement_arena_);
         }
     }
+    keep_map_ = nullptr;
+    keep_map_bytes_ = 0;
+    keep_table_ = nullptr;
+    keep_reused_ = 0;
+#if !defined(_WIN32)
+    if (keep_fd_ >= 0) ::close(keep_fd_);   // (its lock goes with it)
+#endif
+    keep_fd_ = -1;
+    keep_tried_ = false;
     if (xstage_ != nullptr) {
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
@@ -4013,6 +4028,88 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #endif
 }
 
+// STRATA_RESIDENT_MEMFD: open the memfd the server named (its /proc/<pid>/fd/<n> path: this open is a file description of
+// this process, so the lock below is this engine's own).  An engine of an earlier start may still be ending: its lock is
+// waited for up to 30 s; after that, or when the path cannot be opened, the complement is allocated as without the variable.
+bool FileExpertSource::keep_open() {
+    if (keep_tried_) return keep_fd_ >= 0;
+    keep_tried_ = true;
+#if defined(__linux__)
+    const char* path = std::getenv("STRATA_RESIDENT_MEMFD");
+    if (path == nullptr || *path == '\0') return false;
+    const int fd = ::open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        std::fprintf(stderr, "FileExpertSource: WARNING: STRATA_RESIDENT_MEMFD=%s cannot be opened (errno %d: %s); the RAM "
+                             "copy is not kept across an unload\n", path, errno, std::strerror(errno));
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    bool said = false;
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (errno != EWOULDBLOCK || waited > 30.0) {
+            std::fprintf(stderr, "FileExpertSource: WARNING: the kept RAM copy (STRATA_RESIDENT_MEMFD) is still held by another "
+                                 "engine after %.0f s; this start allocates its own\n", waited);
+            ::close(fd);
+            return false;
+        }
+        if (!said) {
+            std::fprintf(stderr, "FileExpertSource: the kept RAM copy is held by an engine that is still ending; waiting\n");
+            said = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    keep_fd_ = fd;
+    return true;
+#else
+    return false;
+#endif
+}
+
+#if defined(__linux__)
+namespace {
+// What the kept arena's bytes depend on besides the plan: the engine version, the expert layout and every model file
+// the experts are read from (path, device, inode, size, modification time).
+std::vector<uint8_t> keep_fingerprint(const std::vector<std::pair<std::string, std::string>>& inputs, int64_t n_layers,
+                                      int64_t n_expert, const std::vector<uint64_t>& layer_offsets,
+                                      const std::vector<uint64_t>& layer_blob_bytes, const std::vector<uint64_t>& role_bytes,
+                                      bool staged) {
+    namespace rk = strata::core::resident_keep;
+    rk::Fingerprint fp;
+    fp.text("strata-resident-keep-v1");
+#ifdef STRATA_VERSION
+    fp.text(STRATA_VERSION);
+#else
+    fp.text("unknown");
+#endif
+    fp.u64((uint64_t) n_layers);
+    fp.u64((uint64_t) n_expert);
+    fp.u64(staged ? 1 : 0);
+    fp.list(layer_offsets);
+    fp.list(layer_blob_bytes);
+    fp.list(role_bytes);
+    std::vector<std::string> paths;
+    for (const auto& in : inputs) paths.push_back(in.second);
+    std::sort(paths.begin(), paths.end());
+    paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+    fp.u64((uint64_t) paths.size());
+    for (const std::string& p : paths) {
+        rk::FileId f;
+        f.path = p;
+        struct stat st{};
+        if (::stat(p.c_str(), &st) == 0) {
+            f.dev = (uint64_t) st.st_dev;
+            f.ino = (uint64_t) st.st_ino;
+            f.size = (uint64_t) st.st_size;
+            f.mtime_ns = (uint64_t) st.st_mtim.tv_sec * 1000000000ull + (uint64_t) st.st_mtim.tv_nsec;
+        }
+        rk::add_file(fp, f);
+    }
+    return fp.bytes;
+}
+}  // namespace
+#endif
+
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
@@ -4053,6 +4150,23 @@ bool FileExpertSource::pin_cache_complement(
     uint64_t bytes = 0;
     if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, primary_gpu_pairs,
                                             additional_gpu_pairs, offsets, bytes, err)) return false;
+    // STRATA_RESIDENT_MEMFD: the pages the kept copy holds already are reused (rebuilt in place when their content does
+    // not fit this plan), so every reading of the available memory below counts them as available.  0 without it.
+    uint64_t keep_credit = 0;
+#if defined(__linux__)
+    if (keep_open()) {
+        struct stat st{};
+        if (fstat(keep_fd_, &st) == 0) keep_credit = (uint64_t) st.st_blocks * 512ull;
+        if (keep_credit > 0)
+            std::fprintf(stderr, "FileExpertSource: the kept RAM copy (STRATA_RESIDENT_MEMFD) holds %.2f GiB; counted as "
+                                 "available for this start\n", (double) keep_credit / 1073741824.0);
+    }
+#endif
+    auto read_available = [&](uint64_t& physical, uint64_t* commit, std::string* why) {
+        if (!available_memory_bytes(physical, commit, why)) return false;
+        physical += keep_credit;
+        return true;
+    };
 #if defined(_WIN32)
     // #467: the GPU cache's pre-fill touched its experts through the mapping (~19 GiB on a 24 GB card), and Windows
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
@@ -4081,7 +4195,7 @@ bool FileExpertSource::pin_cache_complement(
         // they fit, the rest left on the mapped files; Windows commit capacity also limits the allocation (#730).
         uint64_t physical = 0;
         std::string mem_why;
-        if (!available_memory_bytes(physical, &budget_commit, &mem_why)) {
+        if (!read_available(physical, &budget_commit, &mem_why)) {
             err = std::string(budget_automatic_ ? "FileExpertSource: cannot determine available memory for the automatic RAM copy"
                                                 : "FileExpertSource: cannot determine available memory for --resident-budget-gib") + mem_why;
             return false;
@@ -4247,7 +4361,7 @@ bool FileExpertSource::pin_cache_complement(
         uint64_t physical = budget_physical;
         uint64_t commit = budget_commit;
         std::string mem_why3;
-        if (physical == 0 && !available_memory_bytes(physical, &commit, &mem_why3)) {
+        if (physical == 0 && !read_available(physical, &commit, &mem_why3)) {
             err = "FileExpertSource: cannot determine available memory for the resident-memory safety check" + mem_why3;
             return false;
         }
@@ -4303,7 +4417,7 @@ bool FileExpertSource::pin_cache_complement(
         if (budget == std::numeric_limits<uint64_t>::max()) {   // #403: the one reading, taken now
             uint64_t physical = budget_physical, commit = budget_commit;
             std::string mem_why2;
-            if (physical == 0 && !available_memory_bytes(physical, &commit, &mem_why2)) {
+            if (physical == 0 && !read_available(physical, &commit, &mem_why2)) {
                 err = "FileExpertSource: cannot determine available memory for the stage lend regions" + mem_why2;
                 return false;
             }
@@ -4354,10 +4468,23 @@ bool FileExpertSource::pin_cache_complement(
         else {
             if (partial_pin > 0) (void) cudaHostUnregister(arena);
             if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
+#if defined(__linux__)
+            if (keep_map_ != nullptr) {   // the kept copy: its header says incomplete; the memfd keeps the pages
+                (void) munmap(keep_map_, (size_t) keep_map_bytes_);
+                keep_map_ = nullptr;
+                keep_map_bytes_ = 0;
+            } else
+#endif
             std::free(arena);
         }
         arena = nullptr;
     };
+    // STRATA_RESIDENT_MEMFD: the experts already in their place in the kept copy (not copied again), and what that is
+    std::vector<uint8_t> keep_skip;
+    std::vector<uint8_t> keep_fp;
+    uint64_t keep_kept = 0, keep_have = 0;   // bytes kept in place; data pages the memfd held before this start
+    double keep_pin_s = -1;
+    const char* keep_why = "";
 #if defined(__linux__)
     // #1250: the cached pages of the model files this source maps (the engine read them itself), given back
     auto drop_file_cache = [&]() {
@@ -4398,7 +4525,14 @@ bool FileExpertSource::pin_cache_complement(
                                                      : std::max<uint64_t>(headroom_bytes, 2ull << 30);
         }();
 #if defined(__linux__)
-        if (pin) {
+        if (pin && keep_fd_ >= 0) {
+            // the kept copy: its pages are taken from the memfd in steps (fallocate, the same reserve), then page-locked
+            // in one registration as the #1250 path does; the pages already there are not taken again
+            paced = true;
+            if (strata::kernels::cpu::active_numa_split().on)
+                std::fprintf(stderr, "FileExpertSource: NUMA placement skipped: the complement is the kept RAM copy "
+                                     "(STRATA_RESIDENT_MEMFD), whose pages stay where they are\n");
+        } else if (pin) {
             static const int guard = [] {
                 const char* v = std::getenv("STRATA_PIN_GUARD");
                 return v == nullptr ? 1 : std::atoi(v);
@@ -4474,6 +4608,73 @@ bool FileExpertSource::pin_cache_complement(
                 std::fflush(stderr);
             }
             errno = 0;
+#if defined(__linux__)
+            if (keep_fd_ >= 0) {
+                // The kept copy: the header (the fingerprint and which expert sits where), then the arena.  The old header is
+                // read first; when it is usable the plan is made sticky (the experts it holds keep their places), then the
+                // memfd is grown if it must be (its old contents stay), marked incomplete, and cut to this size.
+                namespace rk = strata::core::resident_keep;
+                keep_fp = keep_fingerprint(inputs_, n_layers_, n_expert_, layer_offsets_, layer_blob_bytes_, role_bytes_,
+                                           staged());
+                const uint64_t hb = rk::header_bytes(keep_fp.size(), offsets.size());
+                struct stat st{};
+                const uint64_t old_size = fstat(keep_fd_, &st) == 0 ? (uint64_t) st.st_size : 0;
+                std::vector<uint8_t> old_head((size_t) std::min(old_size, hb), 0);
+                for (size_t got_h = 0; got_h < old_head.size();) {
+                    const ssize_t r = pread(keep_fd_, old_head.data() + got_h, old_head.size() - got_h, (off_t) got_h);
+                    if (r <= 0) { old_head.resize(got_h); break; }
+                    got_h += (size_t) r;
+                }
+                const rk::Existing old = rk::read_header(old_head.data(), old_head.size() < hb ? old_head.size() : old_size,
+                                                         keep_fp, offsets.size());
+                keep_why = old.why;
+                if (old.usable) {
+                    // the sticky layout may leave gaps: it may grow past the fresh plan, as far as the memory check allowed
+                    uint64_t limit = budget != std::numeric_limits<uint64_t>::max() ? budget : bytes + bytes / 50;
+                    if (budget_bytes > 0 && budget_bytes != kResidentWhatFits) limit = std::min(limit, budget_bytes);
+                    limit = std::max(limit, bytes);
+                    std::vector<uint64_t> sticky = offsets;
+                    const uint64_t sticky_bytes = rk::sticky_plan(old, sticky, layer_blob_bytes_, (uint64_t) n_expert_, limit);
+                    if (sticky_bytes > 0) {
+                        if (sticky_bytes != bytes)
+                            std::fprintf(stderr, "FileExpertSource: the kept RAM copy's layout: %.2f GiB (the fresh plan %.2f GiB)\n",
+                                         (double) sticky_bytes / 1073741824.0, (double) bytes / 1073741824.0);
+                        offsets.swap(sticky);
+                        bytes = sticky_bytes;
+                    }
+                }
+                keep_kept = rk::reuse_plan(old, offsets, layer_blob_bytes_, (uint64_t) n_expert_, keep_skip);
+                const uint64_t total = hb + rk::round_up(bytes, rk::kPage);
+                const uint64_t span = std::max(old_size, total);
+                void* m = MAP_FAILED;
+                if (old_size >= span || ftruncate(keep_fd_, (off_t) span) == 0)
+                    m = mmap(nullptr, (size_t) span, PROT_READ | PROT_WRITE, MAP_SHARED, keep_fd_, 0);
+                if (m == MAP_FAILED) {
+                    const int e = errno;
+                    err = "FileExpertSource: the kept RAM copy (STRATA_RESIDENT_MEMFD) cannot be mapped (errno " +
+                          std::to_string(e) + ": " + std::strerror(e) + ")";
+                    return false;
+                }
+                uint8_t* map = (uint8_t*) m;
+                if (old_size >= 8 * rk::kFixedWords) rk::mark_incomplete(map);
+                if (span > total) {
+                    (void) munmap(map + total, (size_t) (span - total));
+                    if (ftruncate(keep_fd_, (off_t) total) != 0)
+                        std::fprintf(stderr, "FileExpertSource: WARNING: the kept RAM copy could not be shortened to "
+                                             "%.2f GiB (errno %d)\n", (double) total / 1073741824.0, errno);
+                }
+                if (madvise(map, (size_t) total, MADV_NOHUGEPAGE) != 0)
+                    std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the kept RAM copy failed "
+                                         "(errno %d)\n", errno);
+                keep_map_ = map;
+                keep_map_bytes_ = total;
+                keep_have = keep_credit > hb ? std::min(keep_credit - hb, bytes) : 0;
+                arena = map + hb;
+                std::fprintf(stderr, "FileExpertSource: the kept RAM copy (STRATA_RESIDENT_MEMFD): %.2f of %.2f GiB already "
+                                     "in place%s%s\n", (double) keep_kept / 1073741824.0, (double) bytes / 1073741824.0,
+                             old.usable ? "" : "; not reusable: ", old.usable ? "" : old.why);
+            } else
+#endif
             if (paced) {   // page-aligned: the steps are registered on page boundaries
 #if !defined(_WIN32)
                 void* aligned = nullptr;
@@ -4532,12 +4733,19 @@ bool FileExpertSource::pin_cache_complement(
                     while (got < bytes) {
                         const uint64_t step = std::min<uint64_t>(kStep, bytes - got);
                         uint64_t avail_now = 0;
-                        if (!available_memory_bytes(avail_now) || !detail::pin_step_fits(avail_now, step, pace_reserve)) {
+                        // (the kept copy: the pages it held already are not new memory)
+                        if (!(keep_map_ != nullptr && got + step <= keep_have) &&
+                            (!available_memory_bytes(avail_now) || !detail::pin_step_fits(avail_now, step, pace_reserve))) {
                             stop = "the RAM left would fall under the reserve";
                             break;
                         }
 #if defined(__linux__)
-                        if (numa.place) numa.touch_step((uint8_t*) arena, got, got + step);   // slices on their nodes
+                        if (keep_map_ != nullptr) {   // the memfd's pages, its contents kept (a touch would zero them)
+                            if (fallocate(keep_fd_, 0, (off_t) ((uint8_t*) arena - keep_map_ + got), (off_t) step) != 0) {
+                                stop = "the kept RAM copy could not take more pages";
+                                break;
+                            }
+                        } else if (numa.place) numa.touch_step((uint8_t*) arena, got, got + step);   // slices on their nodes
                         else
 #endif
                             for (uint64_t at = got; at < got + step; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
@@ -4551,6 +4759,7 @@ bool FileExpertSource::pin_cache_complement(
                         const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
                         if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
                     }
+                    const auto reg_t0 = std::chrono::steady_clock::now();
                     if (w > 0) {
                         const uint64_t reg_step = 2ull << 30;
                         bool reg_ok = false;
@@ -4582,6 +4791,8 @@ bool FileExpertSource::pin_cache_complement(
                         }
                         if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
                     }
+                    if (keep_map_ != nullptr)
+                        keep_pin_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count();
                     lock_off = partial_pin;
                     char msg[240];
                     if (stop != nullptr)
@@ -4678,15 +4889,18 @@ bool FileExpertSource::pin_cache_complement(
             };
             if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
                 std::vector<std::pair<int32_t, int32_t>> ahead;
-                for (int64_t expert = 0; expert < n_expert_; ++expert)
-                    if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
+                for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                    if (offsets[index] != kNoComplement && (keep_skip.empty() || !keep_skip[index]))
                         ahead.emplace_back((int32_t) layer, (int32_t) expert);
+                }
                 (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
             }
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
                 const uint64_t offset = offsets[index];
                 if (offset == kNoComplement) continue;
+                if (!keep_skip.empty() && keep_skip[index]) continue;   // the kept copy has it in this place already
                 if (offset > bytes || blob_bytes > bytes - offset) {
                     fail("FileExpertSource: invalid blob bounds while building the cache complement");
                     return;
@@ -4748,7 +4962,7 @@ bool FileExpertSource::pin_cache_complement(
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
         }
     };
-    {
+    if (keep_map_ == nullptr || keep_kept < bytes) {   // (the kept copy that has every expert in place copies nothing)
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::vector<std::thread> pool;
         for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
@@ -4788,6 +5002,19 @@ bool FileExpertSource::pin_cache_complement(
                      (unsigned long long) h, (double) bytes / 1073741824.0);
     }
 
+#if defined(__linux__)
+    if (keep_map_ != nullptr) {
+        // the copy is whole: the header says so now (a crash before this line leaves it incomplete, rebuilt next time)
+        namespace rk = strata::core::resident_keep;
+        rk::write_header(keep_map_, keep_fp, offsets, bytes);
+        keep_table_ = (uint64_t*) keep_map_ + rk::offsets_word(keep_fp.size());
+        keep_reused_ = keep_kept;
+        char pin_text[64] = "not page-locked";
+        if (keep_pin_s >= 0) std::snprintf(pin_text, sizeof pin_text, "page-locked again in %.1f s", keep_pin_s);
+        std::fprintf(stderr, "FileExpertSource: kept RAM copy (STRATA_RESIDENT_MEMFD): %.2f GiB reused, %.2f GiB copied; %s\n",
+                     (double) keep_kept / 1073741824.0, (double) (bytes - keep_kept) / 1073741824.0, pin_text);
+    }
+#endif
     complement_arena_ = arena;
     complement_host_ = host;
     complement_device_ = device;
@@ -4908,6 +5135,12 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                 }
                 if (exchange_storage_.initialize_sized(complement_offsets_, sizes, (uint8_t*)complement_host_, complement_device_,
                         complement_bytes_, xstage_, (const uint8_t*)device, (uint64_t)total, (size_t)n, (size_t)bounce, reason)) {
+                    if (keep_map_ != nullptr) {   // the rotation moves experts outside the arena: the kept copy is not kept
+                        strata::core::resident_keep::mark_incomplete(keep_map_);
+                        keep_table_ = nullptr;
+                        std::fprintf(stderr, "FileExpertSource: STRATA_EXCHANGE_ROTATE: the kept RAM copy "
+                                             "(STRATA_RESIDENT_MEMFD) will be rebuilt at the next start\n");
+                    }
                     std::fprintf(stderr, "FileExpertSource: exchange buffer rotation enabled: %lld buffers in %zu block sizes "
                                          "(largest %llu bytes, %.2f GiB page-locked); no host commit memcpy\n",
                                  (long long)n, exchange_storage_.block_sizes(), (unsigned long long)blob,
@@ -4992,8 +5225,12 @@ int64_t FileExpertSource::commit_exchanges() {
         const uint64_t at = complement_offsets_[x.in];
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr) {
+            strata::core::resident_keep::drop(keep_table_, x.in);   // STRATA_RESIDENT_MEMFD: no expert claims the place while it is written
             std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) x.bytes);
-            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) ++n;
+            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) {
+                ++n;
+                strata::core::resident_keep::set(keep_table_, x.out, complement_offsets_[x.out]);
+            }
         }
         override_[x.out] = nullptr;
     }
@@ -5044,8 +5281,10 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
         const auto it = stage_of_.find((int64_t) i_in);
         if (it == stage_of_.end() || stage_busy_[it->second] || stage_key_[it->second] != (int64_t) i_in) return false;
         if (fs != nullptr) fs->hold(layer, (int32_t) out);
+        strata::core::resident_keep::drop(keep_table_, i_out);   // STRATA_RESIDENT_MEMFD: no expert claims the place while it is written
         std::memcpy((uint8_t*) complement_host_ + (size_t) at, stage_buf_[it->second].get(), (size_t) bytes);
         moved = detail::exchange_cache_complement(complement_offsets_, i_out, i_in);
+        if (moved) strata::core::resident_keep::set(keep_table_, i_in, complement_offsets_[i_in]);
         if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     }
     if (moved) { ++ram_adapts_; ++ram_staged_; }
@@ -5068,8 +5307,10 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
     // #2134: a Foresight slot may be copying out of `out`'s place right now; it is dropped (never served) before the place is rewritten
     ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
     if (fs != nullptr) fs->hold(layer, (int32_t) out);
+    strata::core::resident_keep::drop(keep_table_, i_out);   // STRATA_RESIDENT_MEMFD: no expert claims the place while it is written
     std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) bytes);
     const bool moved = detail::exchange_cache_complement(complement_offsets_, i_out, i_in);
+    if (moved) strata::core::resident_keep::set(keep_table_, i_in, complement_offsets_[i_in]);
     if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     if (!moved) return false;
     ++ram_adapts_;
@@ -5197,8 +5438,10 @@ void FileExpertSource::commit_copies() {
         const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
         const uint64_t at = complement_offsets_[x.in];
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
-            complement_host_ != nullptr)
+            complement_host_ != nullptr) {
+            strata::core::resident_keep::drop(keep_table_, x.in);   // STRATA_RESIDENT_MEMFD: claimed again by commit_flip
             std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) x.bytes);
+        }
     }
 }
 
@@ -5219,8 +5462,10 @@ int64_t FileExpertSource::commit_flip() {
         const uint64_t at = complement_offsets_[x.in];
         // the same test as commit_copies: an exchange whose bytes were copied is the one that flips
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
-            complement_host_ != nullptr && detail::exchange_cache_complement(complement_offsets_, x.in, x.out))
+            complement_host_ != nullptr && detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) {
             ++n;
+            strata::core::resident_keep::set(keep_table_, x.out, complement_offsets_[x.out]);
+        }
         override_[x.out] = nullptr;
     }
     fs_hold_staged(false);

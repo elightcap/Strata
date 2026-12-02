@@ -47744,6 +47744,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RESIDENT_MEMFD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 4038,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [
+    {
+     "file": "serve/resident_keep.py",
+     "line": 57,
+     "value": "path"
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:428"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "set by the server (serve/resident_keep.py) when keep_resident_copy is on: the memfd that keeps the resident RAM copy across an unload",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RESIDENT_PIN",
    "backends": [
     "cuda-hip",

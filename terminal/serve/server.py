@@ -9738,6 +9738,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         elif split:
             engine = start_split(cfg, split, exe, effort_end or [], lazy, offline=a.offline)
         else:
+            from serve import resident_keep              # opt-in: the RAM copy of the experts kept across an unload
+            keep_note = resident_keep.apply(cfg, env)
+            if keep_note:
+                print(f"[strata] {keep_note}", flush=True)
             engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))

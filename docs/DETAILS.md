@@ -421,6 +421,25 @@ curl -X POST -H "Content-Type: application/json" localhost:8080/unload
 Monitor shows the state. Unloading ends the engine process and the image encoder, so their VRAM and RAM return at once. The
 model files stay in the OS file cache, so loading again takes seconds while that RAM is not needed elsewhere.
 
+**Keeping the RAM copy across an unload** (opt-in, Linux). In the RAM modes (`--resident-budget-gib`, the automatic RAM
+copy) every start copies the experts the GPU cache does not hold from the model files into RAM, tens of GB, and that copy
+is most of the load time. With `"keep_resident_copy": true` in `strata-<model>.json` (or `STRATA_KEEP_RESIDENT_COPY=1`
+in the server's environment) the server keeps that copy in a memory object of its own (a memfd) and names it to every
+engine it starts (`STRATA_RESIDENT_MEMFD`). After `/unload` the card is free, but the copy stays in RAM. The next start
+finds the experts already in place and only page-locks them again. The log says so:
+`FileExpertSource: kept RAM copy (STRATA_RESIDENT_MEMFD): 68.78 GiB reused, 0.00 GiB copied; page-locked again in N s`.
+
+- **The trade-off:** while the model is unloaded, the copy still holds its RAM (about 69 GB for UD-Q4_K_XL at
+  `--resident-budget-gib 71`). That RAM comes back when the server stops. Turn it on only when the other program needs
+  the card and not that RAM.
+- **What is reused:** an expert is reused only when the model files (path, size, modification time), the expert layout and
+  the engine version are the same, and the new start puts it at exactly the same place. The adaptive swaps that move
+  experts between the card and RAM while the server runs are tracked, so only the experts they moved are copied again.
+  A start whose GPU cache holds a different set of experts (less free VRAM, for example) moves every place after the first
+  change, and the copy is made again in the same memory. A copy that was cut short (a crash) is never reused.
+- **What is not covered:** `STRATA_EXCHANGE_ROTATE=1` moves experts outside the copy, so the next start rebuilds it. NUMA
+  placement (`STRATA_NUMA_SPLIT`) is skipped for a kept copy. With replicas or the split engine the setting is ignored.
+
 **Lazy start.** `terminal/serve/server.py --engine strata --config strata-<model>.json --lazy` (or `"lazy_load": true`) starts the HTTP
 API without the engine or the vision encoder. The first generation request or `POST /load` loads them, including
 `before_load` and `min_free_vram_mib`. `POST /v1/load` and `/v1/unload` are JSON control aliases (they need the API key,

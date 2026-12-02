@@ -827,6 +827,10 @@ public:
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    /// STRATA_RESIDENT_MEMFD: the complement is the server's kept copy (mapped from its memfd), and how many of its bytes
+    /// this start found already in place (not copied again).
+    bool resident_kept() const { return keep_map_ != nullptr; }
+    uint64_t resident_kept_reused() const { return keep_reused_; }
 
     // ---- the resident RAM mode and the adaptive tier.  A swap puts `in` (held here) into a GPU slot and evicts
     // `out` (held only by that slot).  Before the slot is overwritten the caller copies it back into an exchange
@@ -1298,6 +1302,15 @@ private:
     bool complement_ready_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
+    // STRATA_RESIDENT_MEMFD (strata/core/resident_keep.hpp): the complement lives in a memfd the server keeps, so the next
+    // engine after an unload maps it instead of copying it again.  All empty/null when the variable is not set.
+    int keep_fd_ = -1;                        ///< the memfd, opened from the path the server named (a lock of its own)
+    bool keep_tried_ = false;                 ///< keep_open ran (once per source)
+    uint8_t* keep_map_ = nullptr;             ///< the memfd's mapping: the header, then the arena
+    uint64_t keep_map_bytes_ = 0;
+    uint64_t* keep_table_ = nullptr;          ///< the header's offsets table, kept true by the adaptive swaps
+    uint64_t keep_reused_ = 0;                ///< resident_kept_reused
+    bool keep_open();
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     bool budget_automatic_ = false;           ///< budget_is_automatic
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
