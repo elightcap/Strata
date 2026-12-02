@@ -429,6 +429,18 @@ engine it starts (`STRATA_RESIDENT_MEMFD`). After `/unload` the card is free, bu
 finds the experts already in place and only page-locks them again. The log says so:
 `FileExpertSource: kept RAM copy (STRATA_RESIDENT_MEMFD): 68.78 GiB reused, 0.00 GiB copied; page-locked again in N s`.
 
+Measured 2026-12-02 on one RX 6900 XT 16 GB, 125 GB RAM, Linux, ROCm, Qwen3.8-Flash-Next UD-Q4_K_XL at
+`--resident-budget-gib 71` (68.78 GiB in RAM), one request of a few tokens after `POST /unload`:
+
+| | setting off | setting on |
+| --- | --- | --- |
+| the request after the unload (reload included) | 78.8 s | 24.1 s |
+| the RAM copy ready in | 62 s (47 s of copying) | 10 s (nothing copied; 8.6 s to page-lock it again) |
+| RAM available while unloaded | 115.7 GiB | 46.3 GiB (the copy holds 68.8 GiB) |
+
+A cold start with the setting on took 101 s against 83 s off (one run each; the start with the setting on page-locked in
+steps after the copy). The conversation cache is not kept: a long conversation is still read again after a reload.
+
 - **The trade-off:** while the model is unloaded, the copy still holds its RAM (about 69 GB for UD-Q4_K_XL at
   `--resident-budget-gib 71`). That RAM comes back when the server stops. Turn it on only when the other program needs
   the card and not that RAM.
