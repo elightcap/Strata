@@ -74,6 +74,8 @@ public:
     /// width (N when it ran unsliced) or 0 when that product took a path that writes FP32 (MMQ, padded, no FP16 I/O)
     void keep_f16_slices_once(int64_t n_full) { keep_all_n_ = n_full; kept_rows_ = 0; }
     int64_t take_kept_rows() { const int64_t r = kept_rows_; keep_all_n_ = 0; kept_rows_ = 0; return r; }
+    /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
+    void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -158,6 +160,7 @@ private:
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    bool mxfp8_nocache_ = false;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's
