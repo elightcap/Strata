@@ -95,6 +95,16 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x73dfu)) return Rdna23Card::Rx6700Xt;
     }
 
+    // Local: Navi 21 (gfx1030: RX 6800 / 6800 XT / 6900 XT / 6950 XT, 16 GB) as an RDNA2 card of the RX 6700 XT's class, only with
+    // STRATA_RDNA23_GFX1030=1 on top of STRATA_RDNA23=1.  Untested upstream: the RX 6700 XT's defaults were tuned on a 40-CU card.
+    if (arch_eq(p.gcnArchName, "gfx1030") &&
+        (p.multiProcessorCount == 30 || p.multiProcessorCount == 36 || p.multiProcessorCount == 40 ||
+         p.multiProcessorCount == 60 || p.multiProcessorCount == 72 || p.multiProcessorCount == 80) &&
+        p.totalGlobalMem >= (14ull << 30) && p.totalGlobalMem <= (18ull << 30)) {
+        const char* e = std::getenv("STRATA_RDNA23_GFX1030");
+        if (e != nullptr && e[0] == '1' && e[1] == '\0') return Rdna23Card::Rx6700Xt;
+    }
+
     return Rdna23Card::None;
 }
 
