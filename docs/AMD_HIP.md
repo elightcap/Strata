@@ -790,6 +790,10 @@ Shipped: `gfx1030-rocblas-5.6.0.8d1ae90e.txt` (ROCm 10.0.0, the `/opt/rocm` setu
 Other gfx1030 cards run it too, but a table calibrated for them may pick differently; `tune_rocblas` makes one in about 5
 minutes. Data: [2026-10-05-rdna2-rocblas-table](bench-results/2026-10-05-rdna2-rocblas-table/README.md).
 
+Also here (this fork): `gfx1030-rocblas-5.7.0.txt` (made 2026-11-24) and `gfx1030-rocblas-5.8.0.txt` (made 2026-12-09,
+Arch Linux `rocblas 10.2-2`), both made with `tune_rocblas` on one RX 6900 XT under a thermal guard. One 5.8.0 row was
+too hot to measure and keeps the default kernel. No A/B against running without a table has been done for either.
+
 ### Community-made AMD changes (`STRATA_AMD_COMMUNITY_TUNING`, on by default)
 
 Four changes were made and measured by contributors on cards we do not have (no gfx1010 and no gfx1030 here). They are on by default
