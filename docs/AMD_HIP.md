@@ -791,8 +791,9 @@ Other gfx1030 cards run it too, but a table calibrated for them may pick differe
 minutes. Data: [2026-10-05-rdna2-rocblas-table](bench-results/2026-10-05-rdna2-rocblas-table/README.md).
 
 Also here (this fork): `gfx1030-rocblas-5.7.0.txt` (made 2026-11-24) and `gfx1030-rocblas-5.8.0.txt` (made 2026-12-09,
-Arch Linux `rocblas 10.2-2`), both made with `tune_rocblas` on one RX 6900 XT under a thermal guard. One 5.8.0 row was
-too hot to measure and keeps the default kernel. No A/B against running without a table has been done for either.
+Arch Linux `rocblas 10.2-2`), both made with `tune_rocblas` on one RX 6900 XT under a thermal guard. The 5.8.0 table against
+no table on that card (2026-12-12, UD-Q4_K_XL, 2 mirrored rounds): fresh 1,052 / 2,047 / 3,988 / 7,881-token prompts
+529 -> 735 / 966 -> 1,038 / 1,088 -> 1,265 / 1,432 -> 1,474 tok/s; 1,640-token follow-up 2,011 -> 1,915 ms.
 
 ### Community-made AMD changes (`STRATA_AMD_COMMUNITY_TUNING`, on by default)
 
